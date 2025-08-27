@@ -1,7 +1,28 @@
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
+import { debounce } from 'lodash';
+import { TableInfo, CellInfo, RowInfo, BorderInfo, CellBorders, NumberingInfo, TableOfContentsItem } from '../types';
+
+interface WordStructure {
+  document: any;
+  styles: any;
+  numbering: any;
+  zip: JSZip;
+  rawXml: {
+    document: string;
+    styles?: string | null;
+    numbering?: string | null;
+  };
+}
+
+interface NumberingCounters {
+  [key: string]: number;
+}
 
 class WordDocumentParser {
+  private parser: XMLParser;
+  private numberingCounters: NumberingCounters = {};
+
   constructor() {
     this.parser = new XMLParser({
       ignoreAttributes: false,
@@ -12,15 +33,18 @@ class WordDocumentParser {
     });
   }
 
-  async parseDocument(file) {
+  async parseDocument(file: File): Promise<WordStructure> {
     try {
       const zip = await JSZip.loadAsync(file);
       
-      // Đọc document.xml - chứa nội dung chính
-      const documentXml = await zip.file('word/document.xml').async('text');
+      // Read document.xml - main content
+      const documentXml = await zip.file('word/document.xml')?.async('text');
+      if (!documentXml) {
+        throw new Error('document.xml not found in Word file');
+      }
       const documentData = this.parser.parse(documentXml);
       
-      // Đọc styles.xml - chứa định nghĩa styles
+      // Read styles.xml - style definitions
       let stylesData = null;
       let stylesXml = null;
       const stylesFile = zip.file('word/styles.xml');
@@ -29,7 +53,7 @@ class WordDocumentParser {
         stylesData = this.parser.parse(stylesXml);
       }
 
-      // Đọc numbering.xml - chứa định nghĩa numbering
+      // Read numbering.xml - numbering definitions
       let numberingData = null;
       let numberingXml = null;
       const numberingFile = zip.file('word/numbering.xml');
@@ -51,28 +75,27 @@ class WordDocumentParser {
       };
     } catch (error) {
       console.error('Error parsing Word document:', error);
-      throw error;
+      throw new Error(`Failed to parse Word document: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   }
 
-  extractTableStructure(documentData) {
-    const tables = [];
+  extractTableStructure(documentData: any): TableInfo[] {
+    const tables: TableInfo[] = [];
     
-    const findTables = (obj) => {
+    const findTables = (obj: any): void => {
       if (typeof obj !== 'object' || obj === null) return;
       
       if (obj['w:tbl']) {
-        // Tìm thấy table
         const table = obj['w:tbl'];
         const tableInfo = this.parseTable(table);
         tables.push(tableInfo);
       }
       
-      // Recursively tìm trong children
+      // Recursively search in children
       for (const key in obj) {
         if (obj[key] && typeof obj[key] === 'object') {
           if (Array.isArray(obj[key])) {
-            obj[key].forEach(item => findTables(item));
+            obj[key].forEach((item: any) => findTables(item));
           } else {
             findTables(obj[key]);
           }
@@ -84,8 +107,8 @@ class WordDocumentParser {
     return tables;
   }
 
-  parseTable(table) {
-    const rows = [];
+  private parseTable(table: any): TableInfo {
+    const rows: RowInfo[] = [];
     const tableProps = table['w:tblPr'] || {};
     
     // Parse table properties
@@ -94,13 +117,13 @@ class WordDocumentParser {
     // Parse rows
     const tableRows = Array.isArray(table['w:tr']) ? table['w:tr'] : [table['w:tr']];
     
-    tableRows.forEach((row, rowIndex) => {
+    tableRows.forEach((row: any, rowIndex: number) => {
       if (!row) return;
       
-      const cells = [];
+      const cells: CellInfo[] = [];
       const rowCells = Array.isArray(row['w:tc']) ? row['w:tc'] : [row['w:tc']];
       
-      rowCells.forEach((cell, cellIndex) => {
+      rowCells.forEach((cell: any, cellIndex: number) => {
         if (!cell) return;
         
         const cellInfo = this.parseCell(cell, rowIndex, cellIndex);
@@ -121,14 +144,8 @@ class WordDocumentParser {
     };
   }
 
-  parseCell(cell, rowIndex, cellIndex) {
+  private parseCell(cell: any, rowIndex: number, cellIndex: number): CellInfo {
     const cellProps = cell['w:tcPr'] || {};
-    
-    // Debug: log raw cell properties để hiểu structure
-    console.log(`=== Raw Cell [${rowIndex}, ${cellIndex}] ===`);
-    console.log('Cell properties:', cellProps);
-    console.log('Border object:', cellProps['w:tcBorders']);
-    
     const borders = this.parseCellBorders(cellProps['w:tcBorders']);
     
     // Parse cell content
@@ -136,54 +153,36 @@ class WordDocumentParser {
     const paragraphs = cell['w:p'];
     if (paragraphs) {
       const pArray = Array.isArray(paragraphs) ? paragraphs : [paragraphs];
-      content = pArray.map(p => this.parseParagraph(p)).join('\n');
+      content = pArray.map((p: any) => this.parseParagraph(p)).join('\n');
     }
 
-    const cellInfo = {
+    return {
       rowIndex,
       cellIndex,
       content: content.trim(),
       borders: borders,
       properties: cellProps,
       isEmpty: !content.trim(),
-      hasRowSpan: cellProps['w:vMerge'],
-      hasColSpan: cellProps['w:hMerge'] || cellProps['w:gridSpan']
+      hasRowSpan: !!cellProps['w:vMerge'],
+      hasColSpan: !!(cellProps['w:hMerge'] || cellProps['w:gridSpan'])
     };
-
-    // Debug log cho mỗi cell
-    console.log(`Cell [${rowIndex}, ${cellIndex}]: "${content.trim()}"`);
-    console.log('- isEmpty:', cellInfo.isEmpty);
-    console.log('- hasRowSpan:', !!cellInfo.hasRowSpan);
-    console.log('- hasColSpan:', !!cellInfo.hasColSpan);
-    console.log('- borders found:', Object.keys(borders));
-    console.log('- borders detail:', borders);
-
-    return cellInfo;
   }
 
-  parseCellBorders(borderObj) {
-    if (!borderObj) {
-      console.log('  → No border object found');
-      return {};
-    }
+  private parseCellBorders(borderObj: any): CellBorders {
+    if (!borderObj) return {};
     
-    console.log('  → Border object exists:', borderObj);
+    const borders: CellBorders = {};
     
-    const borders = {};
-    
-    // Parse từng border: top, left, bottom, right
-    ['w:top', 'w:left', 'w:bottom', 'w:right'].forEach(direction => {
+    // Parse each border: top, left, bottom, right
+    (['w:top', 'w:left', 'w:bottom', 'w:right'] as const).forEach(direction => {
       const border = borderObj[direction];
-      console.log(`  → Checking ${direction}:`, border);
       
       if (border) {
         const borderStyle = border['@_w:val'];
         const borderSize = border['@_w:sz'];
         const borderColor = border['@_w:color'];
         
-        console.log(`    - Style: ${borderStyle}, Size: ${borderSize}, Color: ${borderColor}`);
-        
-        // Điều kiện nghiêm ngặt để tạo border:
+        // Strict condition to create border
         const hasValidBorder = borderStyle && 
                               borderStyle !== 'nil' && 
                               borderStyle !== 'none' && 
@@ -192,38 +191,29 @@ class WordDocumentParser {
                               parseInt(borderSize) > 0 &&
                               borderColor && 
                               borderColor !== 'auto' &&
-                              borderColor !== 'ffffff' && // Không phải màu trắng
+                              borderColor !== 'ffffff' && 
                               borderColor !== 'FFFFFF';
         
-        console.log(`    - hasValidBorder: ${hasValidBorder}`);
-        
         if (hasValidBorder) {
-          const directionName = direction.replace('w:', '');
+          const directionName = direction.replace('w:', '') as keyof CellBorders;
           borders[directionName] = {
             style: borderStyle,
             size: borderSize,
             color: borderColor
           };
-          
-          console.log(`    ✅ Added border: ${directionName}`);
-        } else {
-          console.log(`    ❌ Rejected border: ${direction}`);
         }
-      } else {
-        console.log(`    - No ${direction} border defined`);
       }
     });
 
-    console.log('  → Final borders for this cell:', borders);
     return borders;
   }
 
-  parseTableBorders(borderObj) {
+  private parseTableBorders(borderObj: any): CellBorders {
     if (!borderObj) return {};
     return this.parseCellBorders(borderObj);
   }
 
-  parseParagraph(paragraph) {
+  private parseParagraph(paragraph: any): string {
     if (!paragraph) return '';
     
     let text = '';
@@ -231,7 +221,7 @@ class WordDocumentParser {
     
     if (runs) {
       const runArray = Array.isArray(runs) ? runs : [runs];
-      text = runArray.map(run => {
+      text = runArray.map((run: any) => {
         const textNode = run['w:t'];
         if (typeof textNode === 'string') return textNode;
         if (textNode && textNode['#text']) return textNode['#text'];
@@ -242,64 +232,52 @@ class WordDocumentParser {
     return text;
   }
 
-  generateCSSFromBorders(tableStructure) {
-    let cellRules = [];
-    
-    console.log('=== Generating CSS from borders ===');
+  // Debounced version of CSS generation for better performance
+  generateCSSFromBorders = debounce((tableStructure: TableInfo[]): string => {
+    const cellRules: string[] = [];
 
     tableStructure.forEach((table, tableIndex) => {
-      console.log(`Table ${tableIndex}:`, table);
-      
       table.rows.forEach((row) => {
         row.cells.forEach((cell) => {
           if (Object.keys(cell.borders).length > 0) {
             const selector = `table:nth-of-type(${tableIndex + 1}) tr:nth-child(${cell.rowIndex + 1}) td:nth-child(${cell.cellIndex + 1})`;
-            let borderCSS = [];
+            const borderCSS: string[] = [];
 
-            Object.keys(cell.borders).forEach(direction => {
-              const border = cell.borders[direction];
-              const borderWidth = Math.max(1, Math.round(parseInt(border.size) / 8)); // Convert from eighths of a point to pixels
-              const borderColor = `#${border.color}`;
-              borderCSS.push(`border-${direction}: ${borderWidth}px solid ${borderColor}`);
+            Object.entries(cell.borders).forEach(([direction, border]) => {
+              if (border) {
+                const borderWidth = Math.max(1, Math.round(parseInt(border.size) / 8));
+                const borderColor = `#${border.color}`;
+                borderCSS.push(`border-${direction}: ${borderWidth}px solid ${borderColor}`);
+              }
             });
 
             if (borderCSS.length > 0) {
               const rule = `${selector} { ${borderCSS.join('; ')}; }`;
               cellRules.push(rule);
-              console.log(`Generated CSS rule: ${rule}`);
             }
-          } else {
-            console.log(`Cell [${cell.rowIndex}, ${cell.cellIndex}] "${cell.content}" - NO BORDERS, no CSS generated`);
           }
         });
       });
     });
-    
-    console.log('=== Final CSS rules ===');
-    console.log(cellRules.join('\n'));
 
     return cellRules.join('\n');
-  }
+  }, 100);
 
-  // Extract Table of Contents (headings) từ Word document
-  extractTableOfContents(documentData, numberingData) {
-    const headings = [];
+  // Extract Table of Contents with improved performance
+  extractTableOfContents(documentData: any, numberingData: any): TableOfContentsItem[] {
+    const headings: TableOfContentsItem[] = [];
     let headingCounter = 0;
     
-    // Track numbering counters cho từng level và numbering instance
+    // Reset numbering counters for each document
     this.numberingCounters = {};
     
-    console.log('=== Extracting Table of Contents ===');
-    console.log('Numbering data:', numberingData);
-    
-    const findHeadings = (obj, depth = 0) => {
+    const findHeadings = (obj: any, depth: number = 0): void => {
       if (typeof obj !== 'object' || obj === null) return;
       
-      // Tìm paragraphs
       if (obj['w:p']) {
         const paragraphs = Array.isArray(obj['w:p']) ? obj['w:p'] : [obj['w:p']];
         
-        paragraphs.forEach(paragraph => {
+        paragraphs.forEach((paragraph: any) => {
           const headingInfo = this.analyzeHeading(paragraph, headingCounter, numberingData);
           if (headingInfo) {
             headings.push(headingInfo);
@@ -308,85 +286,79 @@ class WordDocumentParser {
         });
       }
       
-      // Recursively tìm trong children
-      for (const key in obj) {
-        if (obj[key] && typeof obj[key] === 'object') {
-          if (Array.isArray(obj[key])) {
-            obj[key].forEach(item => findHeadings(item, depth + 1));
-          } else {
-            findHeadings(obj[key], depth + 1);
+      // Recursively search in children with depth limit for performance
+      if (depth < 10) {
+        for (const key in obj) {
+          if (obj[key] && typeof obj[key] === 'object') {
+            if (Array.isArray(obj[key])) {
+              obj[key].forEach((item: any) => findHeadings(item, depth + 1));
+            } else {
+              findHeadings(obj[key], depth + 1);
+            }
           }
         }
       }
     };
 
     findHeadings(documentData);
-    
-    console.log('Found headings:', headings);
     return headings;
   }
 
-  analyzeHeading(paragraph, index, numberingData) {
+  private analyzeHeading(paragraph: any, index: number, numberingData: any): TableOfContentsItem | null {
     if (!paragraph) return null;
     
     const pPr = paragraph['w:pPr'] || {};
     const style = pPr['w:pStyle'];
-    const numPr = pPr['w:numPr']; // Numbering properties
+    const numPr = pPr['w:numPr'];
     
     // Extract text content
     const text = this.parseParagraph(paragraph);
     if (!text.trim()) return null;
     
-    // Phân tích numbering để lấy số thứ tự
+    // Analyze numbering to get sequence text
     let numberingText = '';
     let level = 0;
     let isHeading = false;
     
-    // Kiểm tra style name trước (ưu tiên cao nhất)
+    // Check style name first (highest priority)
     if (style && style['@_w:val']) {
       const styleName = style['@_w:val'].toLowerCase();
       
-      // CHỈ accept heading styles thực sự
+      // Only accept actual heading styles
       if (styleName.includes('heading')) {
         isHeading = true;
         const match = styleName.match(/heading\s*(\d+)/i);
         if (match) {
           level = parseInt(match[1]);
         } else {
-          level = 1; // Default heading level
+          level = 1;
         }
         
-        // Nếu có numbering, lấy numbering text
+        // If has numbering, get numbering text
         if (numPr) {
           const numberingInfo = this.parseNumbering(numPr, numberingData);
           if (numberingInfo) {
             numberingText = numberingInfo.text;
           }
         }
-        
-        console.log(`Found heading style: "${text}" (Style: ${styleName}, Level ${level})`);
       }
       // Title styles
       else if (styleName.includes('title') && !styleName.includes('subtitle')) {
         isHeading = true;
         level = 1;
-        
-        console.log(`Found title: "${text}" (Style: ${styleName}, Level ${level})`);
       }
-      // KHÔNG accept ListParagraph và các style khác làm heading
     }
     
-    // Nếu không có heading style, kiểm tra formatting nghiêm ngặt hơn
+    // If no heading style, check formatting more strictly
     if (!isHeading) {
       const runs = paragraph['w:r'];
       if (runs) {
         const runArray = Array.isArray(runs) ? runs : [runs];
         
-        // Kiểm tra bold, size lớn, etc.
         let isBold = false;
         let fontSize = 0;
         
-        runArray.forEach(run => {
+        runArray.forEach((run: any) => {
           const rPr = run['w:rPr'];
           if (rPr) {
             if (rPr['w:b']) isBold = true;
@@ -396,23 +368,17 @@ class WordDocumentParser {
           }
         });
         
-        // Điều kiện NGHIÊM NGẶT hơn: text ngắn, bold, size rất lớn và không có style
+        // Stricter condition: short text, bold, very large size and no style
         if (text.length < 60 && isBold && fontSize > 28 && !style) {
           isHeading = true;
           level = fontSize > 36 ? 1 : fontSize > 32 ? 2 : 3;
-          
-          console.log(`Found formatted heading: "${text}" (Bold: ${isBold}, Size: ${fontSize}, Level ${level})`);
         }
       }
     }
     
     if (isHeading) {
       const headingId = `heading-${index}`;
-      
-      // Tạo display text với numbering
       const displayText = numberingText ? `${numberingText} ${text.trim()}` : text.trim();
-      
-      console.log(`✅ Adding heading: "${displayText}" (Level ${level})`);
       
       return {
         id: headingId,
@@ -428,7 +394,7 @@ class WordDocumentParser {
     return null;
   }
 
-  parseNumbering(numPr, numberingData) {
+  private parseNumbering(numPr: any, numberingData: any): NumberingInfo | null {
     if (!numPr || !numberingData) return null;
     
     const numId = numPr['w:numId'] ? numPr['w:numId']['@_w:val'] : null;
@@ -436,42 +402,40 @@ class WordDocumentParser {
     
     if (!numId) return null;
     
-    console.log(`Parsing numbering: numId=${numId}, ilvl=${ilvl}`);
-    
     try {
-      // Tìm numbering instance
       const numbering = numberingData['w:numbering'];
       if (!numbering) return null;
       
+      // Find numbering instance
       let numInstance = null;
       const nums = numbering['w:num'];
       if (nums) {
         const numArray = Array.isArray(nums) ? nums : [nums];
-        numInstance = numArray.find(num => num['@_w:numId'] === numId);
+        numInstance = numArray.find((num: any) => num['@_w:numId'] === numId);
       }
       
       if (!numInstance) return null;
       
-      // Lấy abstractNumId
+      // Get abstractNumId
       const abstractNumId = numInstance['w:abstractNumId'] ? numInstance['w:abstractNumId']['@_w:val'] : null;
       if (!abstractNumId) return null;
       
-      // Tìm abstract numbering definition
+      // Find abstract numbering definition
       let abstractNum = null;
       const abstractNums = numbering['w:abstractNum'];
       if (abstractNums) {
         const abstractNumArray = Array.isArray(abstractNums) ? abstractNums : [abstractNums];
-        abstractNum = abstractNumArray.find(abs => abs['@_w:abstractNumId'] === abstractNumId);
+        abstractNum = abstractNumArray.find((abs: any) => abs['@_w:abstractNumId'] === abstractNumId);
       }
       
       if (!abstractNum) return null;
       
-      // Lấy level definition
+      // Get level definition
       const lvls = abstractNum['w:lvl'];
       if (!lvls) return null;
       
       const lvlArray = Array.isArray(lvls) ? lvls : [lvls];
-      const levelDef = lvlArray.find(lvl => parseInt(lvl['@_w:ilvl']) === ilvl);
+      const levelDef = lvlArray.find((lvl: any) => parseInt(lvl['@_w:ilvl']) === ilvl);
       
       if (!levelDef) return null;
       
@@ -480,19 +444,17 @@ class WordDocumentParser {
       const lvlText = levelDef['w:lvlText'] ? levelDef['w:lvlText']['@_w:val'] : '';
       const start = levelDef['w:start'] ? parseInt(levelDef['w:start']['@_w:val']) : 1;
       
-      console.log(`Level definition: numFmt=${numFmt}, lvlText=${lvlText}, start=${start}`);
-      
-      // Track numbering counters để có numbering chính xác
+      // Track numbering counters for accurate numbering
       const counterKey = `${numId}_${ilvl}`;
       
-      // Initialize hoặc increment counter
+      // Initialize or increment counter
       if (!this.numberingCounters[counterKey]) {
         this.numberingCounters[counterKey] = start;
       } else {
         this.numberingCounters[counterKey]++;
       }
       
-      // Reset counters của level thấp hơn khi gặp level cao hơn
+      // Reset lower level counters when encountering higher level
       for (let level = ilvl + 1; level <= 10; level++) {
         const lowerKey = `${numId}_${level}`;
         if (this.numberingCounters[lowerKey]) {
@@ -500,8 +462,8 @@ class WordDocumentParser {
         }
       }
       
-      // Generate numbering text với counter hiện tại
-      let numberText = this.generateNumberText(ilvl, numFmt, lvlText, this.numberingCounters[counterKey], numId);
+      // Generate numbering text with current counter
+      const numberText = this.generateNumberText(ilvl, numFmt, lvlText, this.numberingCounters[counterKey], numId);
       
       return {
         text: numberText,
@@ -517,28 +479,26 @@ class WordDocumentParser {
     }
   }
 
-  generateNumberText(level, format, template, currentNumber, numId) {
-    // Generate numbering với multi-level support
+  private generateNumberText(level: number, format: string, template: string, currentNumber: number, numId: string): string {
     let result = template;
     
-    // Replace placeholders %1, %2, %3... với actual numbers
+    // Replace placeholders %1, %2, %3... with actual numbers
     for (let i = 0; i <= level; i++) {
       const placeholder = `%${i + 1}`;
       if (template.includes(placeholder)) {
         const counterKey = `${numId}_${i}`;
         const levelNumber = this.numberingCounters[counterKey] || 1;
         
-        // Get format cho level này
-        let formattedNumber;
+        let formattedNumber: string;
         switch (format) {
           case 'decimal':
             formattedNumber = levelNumber.toString();
             break;
           case 'lowerLetter':
-            formattedNumber = String.fromCharCode(96 + levelNumber); // a, b, c...
+            formattedNumber = String.fromCharCode(96 + levelNumber);
             break;
           case 'upperLetter':
-            formattedNumber = String.fromCharCode(64 + levelNumber); // A, B, C...
+            formattedNumber = String.fromCharCode(64 + levelNumber);
             break;
           case 'lowerRoman':
             formattedNumber = this.toRoman(levelNumber).toLowerCase();
@@ -560,8 +520,8 @@ class WordDocumentParser {
     return result;
   }
 
-  toRoman(num) {
-    const romanNumerals = [
+  private toRoman(num: number): string {
+    const romanNumerals: Array<[string, number]> = [
       ['M', 1000], ['CM', 900], ['D', 500], ['CD', 400],
       ['C', 100], ['XC', 90], ['L', 50], ['XL', 40],
       ['X', 10], ['IX', 9], ['V', 5], ['IV', 4], ['I', 1]

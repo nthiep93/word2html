@@ -7,6 +7,22 @@ body {
   -moz-osx-font-smoothing: grayscale;
   background-color: #f5f5f5;
   overflow-x: hidden; /* Prevent horizontal scrollbar từ sidebar animation */
+  transition: background-color 0.3s ease;
+}
+
+/* Dark mode support */
+body.dark-mode {
+  background-color: #141414;
+  color: #ffffff;
+}
+
+body.dark-mode .ant-layout {
+  background-color: #141414;
+}
+
+body.dark-mode .ant-card {
+  background-color: #1f1f1f;
+  border-color: #303030;
 }
 
 * {
@@ -17,6 +33,44 @@ body {
   max-width: 1200px;
   margin: 0 auto;
   padding: 20px;
+}
+
+/* Responsive design */
+@media (max-width: 1024px) {
+  .container {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 768px) {
+  .container {
+    padding: 12px;
+  }
+  
+  /* Stack buttons vertically on mobile */
+  .ant-space-horizontal {
+    flex-direction: column !important;
+  }
+  
+  .ant-space-horizontal .ant-space-item {
+    margin-right: 0 !important;
+    margin-bottom: 8px !important;
+  }
+}
+
+@media (max-width: 480px) {
+  .container {
+    padding: 8px;
+  }
+  
+  /* Hide sidebar on very small screens */
+  .toc-sidebar {
+    display: none;
+  }
+  
+  .ant-layout-sider {
+    display: none;
+  }
 }
 
 /* Table of Contents Sidebar Styles */
